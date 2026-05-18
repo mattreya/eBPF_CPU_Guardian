@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use guardian_common::{GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_CONNECT, EVENT_TYPE_OPEN, EVENT_TYPE_FORK};
+use guardian_common::{
+    GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_CONNECT, EVENT_TYPE_OPEN, EVENT_TYPE_FORK,
+    EVENT_TYPE_UNLINK, EVENT_TYPE_UNLINKAT,
+};
 
 pub struct ProcessState {
     pub pid: u32,
@@ -25,6 +28,8 @@ impl Analyzer {
     }
 
     pub fn handle_event(&mut self, event: GuardianEvent) -> Option<u32> {
+        let mut newly_detected = false;
+
         match event.event_type {
             EVENT_TYPE_FORK => {
                 let fork = unsafe { event.data.fork };
@@ -69,7 +74,7 @@ impl Analyzer {
 
                 if !state.is_bot && state.score >= self.threshold {
                     state.is_bot = true;
-                    return Some(state.pid);
+                    newly_detected = true;
                 }
             }
             EVENT_TYPE_CONNECT => {
@@ -86,7 +91,7 @@ impl Analyzer {
 
                 if !state.is_bot && state.score >= self.threshold {
                     state.is_bot = true;
-                    return Some(state.pid);
+                    newly_detected = true;
                 }
             }
             EVENT_TYPE_OPEN => {
@@ -116,20 +121,61 @@ impl Analyzer {
                 let filename = std::str::from_utf8(&open.filename)
                     .unwrap_or("")
                     .trim_matches(char::from(0));
-                if filename.ends_with(".pdf") || filename.ends_with(".txt") || filename.ends_with(".doc") {
+
+                if check_sensitive_extension(filename) {
                     state.score += 10;
                 }
 
                 if !state.is_bot && state.score >= self.threshold {
                     state.is_bot = true;
-                    return Some(state.pid);
+                    newly_detected = true;
+                }
+            }
+            EVENT_TYPE_UNLINK | EVENT_TYPE_UNLINKAT => {
+                let state = self.processes.entry(event.pid).or_insert(ProcessState {
+                    pid: event.pid,
+                    score: 0,
+                    comm: String::new(),
+                    is_bot: false,
+                    last_open_time: None,
+                    open_count: 0,
+                });
+
+                state.score += 10;
+
+                let filename = if event.event_type == EVENT_TYPE_UNLINK {
+                    unsafe { &event.data.unlink.filename }
+                } else {
+                    unsafe { &event.data.unlinkat.filename }
+                };
+
+                let filename = std::str::from_utf8(filename)
+                    .unwrap_or("")
+                    .trim_matches(char::from(0));
+
+                if check_sensitive_extension(filename) {
+                    state.score += 10;
+                }
+
+                if !state.is_bot && state.score >= self.threshold {
+                    state.is_bot = true;
+                    newly_detected = true;
                 }
             }
             _ => {}
         }
 
-        None
+        if newly_detected {
+            Some(event.pid)
+        } else {
+            None
+        }
     }
+}
+
+fn check_sensitive_extension(filename: &str) -> bool {
+    let filename_lower = filename.to_lowercase();
+    filename_lower.ends_with(".pdf") || filename_lower.ends_with(".txt") || filename_lower.ends_with(".doc")
 }
 
 #[cfg(test)]
@@ -187,5 +233,27 @@ mod tests {
         };
 
         assert_eq!(analyzer.handle_event(fork_event), Some(101));
+    }
+
+    #[test]
+    fn test_unlink_scoring() {
+        let mut analyzer = Analyzer::new(20);
+        let mut event = GuardianEvent {
+            event_type: EVENT_TYPE_UNLINK,
+            pid: 1234,
+            data: EventData {
+                unlink: UnlinkEvent {
+                    filename: [0; 64],
+                },
+            },
+        };
+
+        let filename = b"sensitive_doc.PDF\0";
+        unsafe {
+            event.data.unlink.filename[..filename.len()].copy_from_slice(filename);
+        }
+
+        // 10 (unlink) + 10 (.pdf case insensitive) = 20
+        assert_eq!(analyzer.handle_event(event), Some(1234));
     }
 }
