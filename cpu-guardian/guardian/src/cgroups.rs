@@ -8,9 +8,23 @@ pub struct CgroupManager {
 impl CgroupManager {
     pub fn new() -> Self {
         let base_path = PathBuf::from("/sys/fs/cgroup/guardian");
+
+        // Enable CPU controller in the root cgroup (best effort)
+        let root_subtree = PathBuf::from("/sys/fs/cgroup/cgroup.subtree_control");
+        if root_subtree.exists() {
+            let _ = fs::write(&root_subtree, "+cpu");
+        }
+
         if !base_path.exists() {
             fs::create_dir_all(&base_path).expect("Failed to create cgroup directory");
         }
+
+        // Enable CPU controller for the guardian cgroup children
+        let guardian_subtree = base_path.join("cgroup.subtree_control");
+        if guardian_subtree.exists() {
+            let _ = fs::write(&guardian_subtree, "+cpu");
+        }
+
         Self { base_path }
     }
 
