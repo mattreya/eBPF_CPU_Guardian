@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use guardian_common::{GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_CONNECT, EVENT_TYPE_OPEN, EVENT_TYPE_FORK};
+use guardian_common::{
+    GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_CONNECT, EVENT_TYPE_OPEN, EVENT_TYPE_FORK,
+    EVENT_TYPE_UNLINK, EVENT_TYPE_UNLINKAT
+};
 
 pub struct ProcessState {
     pub pid: u32,
@@ -26,6 +29,32 @@ impl Analyzer {
 
     pub fn handle_event(&mut self, event: GuardianEvent) -> Option<u32> {
         match event.event_type {
+            EVENT_TYPE_UNLINK | EVENT_TYPE_UNLINKAT => {
+                let state = self.processes.entry(event.pid).or_insert(ProcessState {
+                    pid: event.pid,
+                    score: 0,
+                    comm: String::new(),
+                    is_bot: false,
+                    last_open_time: None,
+                    open_count: 0,
+                });
+
+                state.score += 10;
+
+                let unlink = unsafe { event.data.unlink };
+                let filename = std::str::from_utf8(&unlink.filename)
+                    .unwrap_or("")
+                    .trim_matches(char::from(0));
+
+                if check_sensitive_extension(filename) {
+                    state.score += 10;
+                }
+
+                if !state.is_bot && state.score >= self.threshold {
+                    state.is_bot = true;
+                    return Some(state.pid);
+                }
+            }
             EVENT_TYPE_FORK => {
                 let fork = unsafe { event.data.fork };
                 let is_bot = self.processes.get(&fork.parent_pid).map_or(false, |p| p.is_bot);
@@ -116,7 +145,8 @@ impl Analyzer {
                 let filename = std::str::from_utf8(&open.filename)
                     .unwrap_or("")
                     .trim_matches(char::from(0));
-                if filename.ends_with(".pdf") || filename.ends_with(".txt") || filename.ends_with(".doc") {
+
+                if check_sensitive_extension(filename) {
                     state.score += 10;
                 }
 
@@ -132,10 +162,18 @@ impl Analyzer {
     }
 }
 
+fn check_sensitive_extension(filename: &str) -> bool {
+    let filename_lower = filename.to_lowercase();
+    filename_lower.ends_with(".pdf") || filename_lower.ends_with(".txt") || filename_lower.ends_with(".doc")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use guardian_common::*;
+    use guardian_common::{
+        GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_FORK, EVENT_TYPE_UNLINK,
+        EventData, ExecEvent, ForkEvent, UnlinkEvent
+    };
 
     #[test]
     fn test_scoring() {
@@ -159,6 +197,32 @@ mod tests {
         }
 
         assert_eq!(analyzer.handle_event(event), Some(1234));
+    }
+
+    #[test]
+    fn test_unlink_scoring() {
+        let mut analyzer = Analyzer::new(50);
+        let mut event = GuardianEvent {
+            event_type: EVENT_TYPE_UNLINK,
+            pid: 1234,
+            data: EventData {
+                unlink: UnlinkEvent {
+                    filename: [0; 64],
+                },
+            },
+        };
+
+        // Deleting a non-sensitive file: 10 points
+        analyzer.handle_event(event);
+        assert_eq!(analyzer.processes.get(&1234).unwrap().score, 10);
+
+        // Deleting a sensitive file: 10 (base) + 10 (extension) = 20 points
+        let filename = b"secret.PDF\0";
+        unsafe {
+            event.data.unlink.filename[..filename.len()].copy_from_slice(filename);
+        }
+        analyzer.handle_event(event);
+        assert_eq!(analyzer.processes.get(&1234).unwrap().score, 30);
     }
 
     #[test]
