@@ -1,6 +1,9 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use guardian_common::{GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_CONNECT, EVENT_TYPE_OPEN, EVENT_TYPE_FORK};
+use guardian_common::{
+    GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_CONNECT, EVENT_TYPE_OPEN, EVENT_TYPE_FORK,
+    EVENT_TYPE_UNLINK, EVENT_TYPE_UNLINKAT,
+};
 
 pub struct ProcessState {
     pub pid: u32,
@@ -16,12 +19,37 @@ pub struct Analyzer {
     threshold: u32,
 }
 
+fn check_sensitive_extension(filename: &str) -> bool {
+    let lower = filename.to_ascii_lowercase();
+    lower.ends_with(".pdf") || lower.ends_with(".txt") || lower.ends_with(".doc")
+}
+
 impl Analyzer {
     pub fn new(threshold: u32) -> Self {
         Self {
             processes: HashMap::new(),
             threshold,
         }
+    }
+
+    fn get_or_create_state(&mut self, pid: u32) -> &mut ProcessState {
+        self.processes.entry(pid).or_insert(ProcessState {
+            pid,
+            score: 0,
+            comm: String::new(),
+            is_bot: false,
+            last_open_time: None,
+            open_count: 0,
+        })
+    }
+
+    fn update_bot_status(&mut self, pid: u32) -> Option<u32> {
+        let state = self.processes.get_mut(&pid)?;
+        if !state.is_bot && state.score >= self.threshold {
+            state.is_bot = true;
+            return Some(pid);
+        }
+        None
     }
 
     pub fn handle_event(&mut self, event: GuardianEvent) -> Option<u32> {
@@ -44,15 +72,7 @@ impl Analyzer {
                 }
             }
             EVENT_TYPE_EXEC => {
-                let state = self.processes.entry(event.pid).or_insert(ProcessState {
-                    pid: event.pid,
-                    score: 0,
-                    comm: String::new(),
-                    is_bot: false,
-                    last_open_time: None,
-                    open_count: 0,
-                });
-
+                let state = self.get_or_create_state(event.pid);
                 let exec = unsafe { event.data.exec };
                 let comm = std::str::from_utf8(&exec.comm)
                     .unwrap_or("")
@@ -67,38 +87,15 @@ impl Analyzer {
                     state.score += 50;
                 }
 
-                if !state.is_bot && state.score >= self.threshold {
-                    state.is_bot = true;
-                    return Some(state.pid);
-                }
+                return self.update_bot_status(event.pid);
             }
             EVENT_TYPE_CONNECT => {
-                let state = self.processes.entry(event.pid).or_insert(ProcessState {
-                    pid: event.pid,
-                    score: 0,
-                    comm: String::new(),
-                    is_bot: false,
-                    last_open_time: None,
-                    open_count: 0,
-                });
-
+                let state = self.get_or_create_state(event.pid);
                 state.score += 5;
-
-                if !state.is_bot && state.score >= self.threshold {
-                    state.is_bot = true;
-                    return Some(state.pid);
-                }
+                return self.update_bot_status(event.pid);
             }
             EVENT_TYPE_OPEN => {
-                let state = self.processes.entry(event.pid).or_insert(ProcessState {
-                    pid: event.pid,
-                    score: 0,
-                    comm: String::new(),
-                    is_bot: false,
-                    last_open_time: None,
-                    open_count: 0,
-                });
-
+                let state = self.get_or_create_state(event.pid);
                 let now = Instant::now();
                 if let Some(last) = state.last_open_time {
                     if now.duration_since(last) < Duration::from_millis(100) {
@@ -112,18 +109,28 @@ impl Analyzer {
                 }
                 state.last_open_time = Some(now);
 
-                let open = unsafe { event.data.open };
-                let filename = std::str::from_utf8(&open.filename)
+                let filename = std::str::from_utf8(unsafe { &event.data.path.filename })
                     .unwrap_or("")
                     .trim_matches(char::from(0));
-                if filename.ends_with(".pdf") || filename.ends_with(".txt") || filename.ends_with(".doc") {
+                if check_sensitive_extension(filename) {
                     state.score += 10;
                 }
 
-                if !state.is_bot && state.score >= self.threshold {
-                    state.is_bot = true;
-                    return Some(state.pid);
+                return self.update_bot_status(event.pid);
+            }
+            EVENT_TYPE_UNLINK | EVENT_TYPE_UNLINKAT => {
+                let state = self.get_or_create_state(event.pid);
+                state.score += 10;
+
+                let filename = std::str::from_utf8(unsafe { &event.data.path.filename })
+                    .unwrap_or("")
+                    .trim_matches(char::from(0));
+
+                if check_sensitive_extension(filename) {
+                    state.score += 10;
                 }
+
+                return self.update_bot_status(event.pid);
             }
             _ => {}
         }
@@ -138,6 +145,31 @@ mod tests {
     use guardian_common::*;
 
     #[test]
+    fn test_unlink_scoring() {
+        let mut analyzer = Analyzer::new(20);
+        let mut event = GuardianEvent {
+            event_type: EVENT_TYPE_UNLINK,
+            pid: 1234,
+            data: EventData {
+                path: PathEvent {
+                    filename: [0; 64],
+                },
+            },
+        };
+
+        // Deleting a non-sensitive file: 10 points
+        analyzer.handle_event(event);
+        assert!(!analyzer.processes.get(&1234).unwrap().is_bot);
+
+        // Deleting a sensitive file: 10 + 10 = 20 points
+        let filename = b"secret.pdf\0";
+        unsafe {
+            event.data.path.filename[..filename.len()].copy_from_slice(filename);
+        }
+        assert_eq!(analyzer.handle_event(event), Some(1234));
+    }
+
+    #[test]
     fn test_scoring() {
         let mut analyzer = Analyzer::new(50);
         let mut event = GuardianEvent {
@@ -145,8 +177,7 @@ mod tests {
             pid: 1234,
             data: EventData {
                 exec: ExecEvent {
-                    pid: 1234,
-                    tgid: 1234,
+                    tid: 1234,
                     comm: [0; 16],
                 },
             },
@@ -170,7 +201,7 @@ mod tests {
             event_type: EVENT_TYPE_EXEC,
             pid: 100,
             data: EventData {
-                exec: ExecEvent { pid: 100, tgid: 100, comm: [0; 16] }
+                exec: ExecEvent { tid: 100, comm: [0; 16] }
             }
         };
         let comm = b"openclaw\0";
