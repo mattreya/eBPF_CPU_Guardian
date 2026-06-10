@@ -1,5 +1,6 @@
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use log::warn;
 
 pub struct CgroupManager {
     base_path: PathBuf,
@@ -8,10 +9,27 @@ pub struct CgroupManager {
 impl CgroupManager {
     pub fn new() -> Self {
         let base_path = PathBuf::from("/sys/fs/cgroup/guardian");
+
+        // Try to enable CPU controller in the root and base path
+        let _ = Self::enable_cpu_controller(Path::new("/sys/fs/cgroup"));
+
         if !base_path.exists() {
-            fs::create_dir_all(&base_path).expect("Failed to create cgroup directory");
+            if let Err(e) = fs::create_dir_all(&base_path) {
+                warn!("Failed to create cgroup directory: {}", e);
+            }
         }
+
+        let _ = Self::enable_cpu_controller(&base_path);
+
         Self { base_path }
+    }
+
+    fn enable_cpu_controller(path: &Path) -> std::io::Result<()> {
+        let control_file = path.join("cgroup.subtree_control");
+        if control_file.exists() {
+            fs::write(control_file, "+cpu")?;
+        }
+        Ok(())
     }
 
     pub fn apply_limit(&self, pid: u32, cpu_percentage: u32) -> std::io::Result<()> {
