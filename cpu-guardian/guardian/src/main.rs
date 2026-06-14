@@ -1,14 +1,11 @@
 use aya::{
-    include_bytes_aligned,
-    maps::perf::AsyncPerfEventArray,
-    programs::TracePoint,
-    util::online_cpus,
+    include_bytes_aligned, maps::perf::AsyncPerfEventArray, programs::TracePoint, util::online_cpus,
     Ebpf,
 };
 use aya_log::EbpfLogger;
-use guardian_common::GuardianEvent;
 use clap::Parser;
-use log::{info, warn, error};
+use guardian_common::GuardianEvent;
+use log::{error, info, warn};
 use tokio::signal;
 use tokio::sync::mpsc;
 
@@ -35,32 +32,54 @@ async fn main() -> Result<(), anyhow::Error> {
 
     // This will include the eBPF object file at compile time.
     #[cfg(debug_assertions)]
-    let bpf_data = include_bytes_aligned!(
-        "../../target/bpfel-unknown-none/debug/guardian"
-    );
+    let bpf_data = include_bytes_aligned!("../../target/bpfel-unknown-none/debug/guardian");
     #[cfg(not(debug_assertions))]
-    let bpf_data = include_bytes_aligned!(
-        "../../target/bpfel-unknown-none/release/guardian"
-    );
+    let bpf_data = include_bytes_aligned!("../../target/bpfel-unknown-none/release/guardian");
 
     let mut bpf = Ebpf::load(bpf_data)?;
     if let Err(e) = EbpfLogger::init(&mut bpf) {
         warn!("failed to initialize eBPF logger: {}", e);
     }
 
-    let program_exec: &mut TracePoint = bpf.program_mut("sys_enter_execve").unwrap().try_into()?;
+    let program_exec: &mut TracePoint = bpf
+        .program_mut("sys_enter_execve")
+        .unwrap()
+        .try_into()?;
     program_exec.load()?;
     program_exec.attach("syscalls", "sys_enter_execve")?;
 
-    let program_open: &mut TracePoint = bpf.program_mut("sys_enter_openat").unwrap().try_into()?;
+    let program_open: &mut TracePoint = bpf
+        .program_mut("sys_enter_openat")
+        .unwrap()
+        .try_into()?;
     program_open.load()?;
     program_open.attach("syscalls", "sys_enter_openat")?;
 
-    let program_connect: &mut TracePoint = bpf.program_mut("sys_enter_connect").unwrap().try_into()?;
+    let program_unlink: &mut TracePoint = bpf
+        .program_mut("sys_enter_unlink")
+        .unwrap()
+        .try_into()?;
+    program_unlink.load()?;
+    program_unlink.attach("syscalls", "sys_enter_unlink")?;
+
+    let program_unlinkat: &mut TracePoint = bpf
+        .program_mut("sys_enter_unlinkat")
+        .unwrap()
+        .try_into()?;
+    program_unlinkat.load()?;
+    program_unlinkat.attach("syscalls", "sys_enter_unlinkat")?;
+
+    let program_connect: &mut TracePoint = bpf
+        .program_mut("sys_enter_connect")
+        .unwrap()
+        .try_into()?;
     program_connect.load()?;
     program_connect.attach("syscalls", "sys_enter_connect")?;
 
-    let program_fork: &mut TracePoint = bpf.program_mut("sched_process_fork").unwrap().try_into()?;
+    let program_fork: &mut TracePoint = bpf
+        .program_mut("sched_process_fork")
+        .unwrap()
+        .try_into()?;
     program_fork.load()?;
     program_fork.attach("sched", "sched_process_fork")?;
 
@@ -84,7 +103,8 @@ async fn main() -> Result<(), anyhow::Error> {
                     Ok(events) => {
                         for i in 0..events.read {
                             let buf = &buffers[i];
-                            let event = unsafe { (buf.as_ptr() as *const GuardianEvent).read_unaligned() };
+                            let event =
+                                unsafe { (buf.as_ptr() as *const GuardianEvent).read_unaligned() };
                             if let Err(_) = tx.send(event).await {
                                 return;
                             }
@@ -108,7 +128,10 @@ async fn main() -> Result<(), anyhow::Error> {
 
         while let Some(event) = rx.recv().await {
             if let Some(pid) = analyzer.handle_event(event) {
-                info!("Bot detected! PID: {}. Throttling to {}% CPU", pid, cpu_limit);
+                info!(
+                    "Bot detected! PID: {}. Throttling to {}% CPU",
+                    pid, cpu_limit
+                );
                 if let Err(e) = cgroup_manager.apply_limit(pid, cpu_limit) {
                     error!("Failed to apply cgroup limit to PID {}: {}", pid, e);
                 }
@@ -116,7 +139,10 @@ async fn main() -> Result<(), anyhow::Error> {
         }
     });
 
-    info!("CPU Guardian started. CPU Limit: {}%, Threshold: {}", cpu_limit, threshold);
+    info!(
+        "CPU Guardian started. CPU Limit: {}%, Threshold: {}",
+        cpu_limit, threshold
+    );
     info!("Waiting for Ctrl-C...");
     signal::ctrl_c().await?;
     info!("Exiting...");
