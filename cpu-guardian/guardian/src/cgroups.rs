@@ -1,3 +1,4 @@
+use log::warn;
 use std::fs;
 use std::path::PathBuf;
 
@@ -7,10 +8,23 @@ pub struct CgroupManager {
 
 impl CgroupManager {
     pub fn new() -> Self {
+        let root_control = PathBuf::from("/sys/fs/cgroup/cgroup.subtree_control");
+        if let Err(e) = fs::write(root_control, "+cpu") {
+            warn!("Failed to enable CPU controller in root cgroup: {}", e);
+        }
+
         let base_path = PathBuf::from("/sys/fs/cgroup/guardian");
         if !base_path.exists() {
-            fs::create_dir_all(&base_path).expect("Failed to create cgroup directory");
+            if let Err(e) = fs::create_dir_all(&base_path) {
+                warn!("Failed to create cgroup directory {}: {}", base_path.display(), e);
+            }
         }
+
+        let guardian_control = base_path.join("cgroup.subtree_control");
+        if let Err(e) = fs::write(guardian_control, "+cpu") {
+            warn!("Failed to enable CPU controller in guardian cgroup: {}", e);
+        }
+
         Self { base_path }
     }
 
