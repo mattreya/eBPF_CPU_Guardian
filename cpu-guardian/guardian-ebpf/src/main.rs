@@ -3,14 +3,15 @@
 #![allow(static_mut_refs)]
 
 use aya_ebpf::{
-    macros::{tracepoint, map},
+    helpers::{bpf_get_current_pid_tgid, bpf_probe_read_user, bpf_probe_read_user_str_bytes},
+    macros::{map, tracepoint},
     maps::PerfEventArray,
     programs::TracePointContext,
-    helpers::{bpf_get_current_pid_tgid, bpf_get_current_comm, bpf_probe_read_user, bpf_probe_read_user_str_bytes},
 };
 use guardian_common::{
-    GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_CONNECT, EVENT_TYPE_OPEN, EVENT_TYPE_FORK,
-    ExecEvent, ConnectEvent, OpenEvent, ForkEvent, EventData
+    ConnectEvent, EventData, ExecEvent, ForkEvent, GuardianEvent, PathEvent,
+    EVENT_TYPE_CONNECT, EVENT_TYPE_EXEC, EVENT_TYPE_FORK, EVENT_TYPE_OPEN, EVENT_TYPE_UNLINK,
+    EVENT_TYPE_UNLINKAT,
 };
 
 use core::mem;
@@ -40,16 +41,13 @@ fn try_sys_enter_execve(ctx: TracePointContext) -> Result<u32, i64> {
             exec: ExecEvent {
                 pid: tid,
                 tgid: pid,
-                comm: [0; 16],
+                filename: [0; 64],
             },
         },
     };
 
     unsafe {
-        bpf_probe_read_user_str_bytes(
-            filename_ptr,
-            &mut event.data.exec.comm,
-        )?;
+        bpf_probe_read_user_str_bytes(filename_ptr, &mut event.data.exec.filename)?;
         EVENTS.output(&ctx, &event, 0);
     }
 
@@ -72,14 +70,14 @@ fn try_sys_enter_connect(ctx: TracePointContext) -> Result<u32, i64> {
 
     let sa: sockaddr = unsafe { bpf_probe_read_user(addr_ptr)? };
 
-    if sa.sa_family == 2 { // AF_INET
+    if sa.sa_family == 2 {
+        // AF_INET
         let sin: sockaddr_in = unsafe { mem::transmute(sa) };
         let event = GuardianEvent {
             event_type: EVENT_TYPE_CONNECT,
             pid,
             data: EventData {
                 connect: ConnectEvent {
-                    pid,
                     addr: sin.sin_addr.s_addr,
                     port: sin.sin_port.to_be(),
                 },
@@ -111,18 +109,12 @@ fn try_sys_enter_openat(ctx: TracePointContext) -> Result<u32, i64> {
         event_type: EVENT_TYPE_OPEN,
         pid,
         data: EventData {
-            open: OpenEvent {
-                pid,
-                filename: [0; 64],
-            },
+            path: PathEvent { filename: [0; 64] },
         },
     };
 
     unsafe {
-        bpf_probe_read_user_str_bytes(
-            filename_ptr,
-            &mut event.data.open.filename,
-        )?;
+        bpf_probe_read_user_str_bytes(filename_ptr, &mut event.data.path.filename)?;
         EVENTS.output(&ctx, &event, 0);
     }
 
@@ -145,14 +137,71 @@ fn try_sched_process_fork(ctx: TracePointContext) -> Result<u32, i64> {
         event_type: EVENT_TYPE_FORK,
         pid: parent_pid,
         data: EventData {
-            fork: ForkEvent {
-                parent_pid,
-                child_pid,
-            },
+            fork: ForkEvent { child_pid },
         },
     };
 
     unsafe {
+        EVENTS.output(&ctx, &event, 0);
+    }
+
+    Ok(0)
+}
+
+#[tracepoint(category = "syscalls", name = "sys_enter_unlink")]
+pub fn sys_enter_unlink(ctx: TracePointContext) -> u32 {
+    match try_sys_enter_unlink(ctx) {
+        Ok(ret) => ret,
+        Err(ret) => ret as u32,
+    }
+}
+
+fn try_sys_enter_unlink(ctx: TracePointContext) -> Result<u32, i64> {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let pid = (pid_tgid >> 32) as u32;
+
+    let filename_ptr: *const u8 = unsafe { ctx.read_at(16)? };
+
+    let mut event = GuardianEvent {
+        event_type: EVENT_TYPE_UNLINK,
+        pid,
+        data: EventData {
+            unlink: PathEvent { filename: [0; 64] },
+        },
+    };
+
+    unsafe {
+        bpf_probe_read_user_str_bytes(filename_ptr, &mut event.data.unlink.filename)?;
+        EVENTS.output(&ctx, &event, 0);
+    }
+
+    Ok(0)
+}
+
+#[tracepoint(category = "syscalls", name = "sys_enter_unlinkat")]
+pub fn sys_enter_unlinkat(ctx: TracePointContext) -> u32 {
+    match try_sys_enter_unlinkat(ctx) {
+        Ok(ret) => ret,
+        Err(ret) => ret as u32,
+    }
+}
+
+fn try_sys_enter_unlinkat(ctx: TracePointContext) -> Result<u32, i64> {
+    let pid_tgid = bpf_get_current_pid_tgid();
+    let pid = (pid_tgid >> 32) as u32;
+
+    let filename_ptr: *const u8 = unsafe { ctx.read_at(24)? };
+
+    let mut event = GuardianEvent {
+        event_type: EVENT_TYPE_UNLINKAT,
+        pid,
+        data: EventData {
+            unlinkat: PathEvent { filename: [0; 64] },
+        },
+    };
+
+    unsafe {
+        bpf_probe_read_user_str_bytes(filename_ptr, &mut event.data.unlinkat.filename)?;
         EVENTS.output(&ctx, &event, 0);
     }
 
