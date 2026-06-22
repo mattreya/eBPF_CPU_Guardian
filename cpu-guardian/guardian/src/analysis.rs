@@ -1,9 +1,11 @@
 use std::collections::HashMap;
 use std::time::{Duration, Instant};
-use guardian_common::{GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_CONNECT, EVENT_TYPE_OPEN, EVENT_TYPE_FORK};
+use guardian_common::{
+    GuardianEvent, EVENT_TYPE_EXEC, EVENT_TYPE_CONNECT, EVENT_TYPE_OPEN, EVENT_TYPE_FORK,
+    EVENT_TYPE_UNLINK, EVENT_TYPE_UNLINKAT,
+};
 
 pub struct ProcessState {
-    pub pid: u32,
     pub score: u32,
     pub comm: String,
     pub is_bot: bool,
@@ -24,15 +26,40 @@ impl Analyzer {
         }
     }
 
+    fn get_or_create_state(&mut self, pid: u32) -> &mut ProcessState {
+        self.processes.entry(pid).or_insert(ProcessState {
+            score: 0,
+            comm: String::new(),
+            is_bot: false,
+            last_open_time: None,
+            open_count: 0,
+        })
+    }
+
+    fn update_bot_status(&mut self, pid: u32, threshold: u32) -> Option<u32> {
+        let state = self.processes.get_mut(&pid)?;
+        if !state.is_bot && state.score >= threshold {
+            state.is_bot = true;
+            Some(pid)
+        } else {
+            None
+        }
+    }
+
+    fn check_sensitive_extension(filename: &str) -> bool {
+        let lower = filename.to_ascii_lowercase();
+        lower.ends_with(".pdf") || lower.ends_with(".txt") || lower.ends_with(".doc")
+    }
+
     pub fn handle_event(&mut self, event: GuardianEvent) -> Option<u32> {
+        let threshold = self.threshold;
         match event.event_type {
             EVENT_TYPE_FORK => {
-                let fork = unsafe { event.data.fork };
+                let fork = unsafe { &event.data.fork };
                 let is_bot = self.processes.get(&fork.parent_pid).map_or(false, |p| p.is_bot);
 
                 self.processes.insert(fork.child_pid, ProcessState {
-                    pid: fork.child_pid,
-                    score: if is_bot { self.threshold } else { 0 },
+                    score: if is_bot { threshold } else { 0 },
                     comm: String::new(),
                     is_bot,
                     last_open_time: None,
@@ -44,16 +71,9 @@ impl Analyzer {
                 }
             }
             EVENT_TYPE_EXEC => {
-                let state = self.processes.entry(event.pid).or_insert(ProcessState {
-                    pid: event.pid,
-                    score: 0,
-                    comm: String::new(),
-                    is_bot: false,
-                    last_open_time: None,
-                    open_count: 0,
-                });
+                let exec = unsafe { &event.data.exec };
+                let state = self.get_or_create_state(event.pid);
 
-                let exec = unsafe { event.data.exec };
                 let comm = std::str::from_utf8(&exec.comm)
                     .unwrap_or("")
                     .trim_matches(char::from(0));
@@ -67,37 +87,16 @@ impl Analyzer {
                     state.score += 50;
                 }
 
-                if !state.is_bot && state.score >= self.threshold {
-                    state.is_bot = true;
-                    return Some(state.pid);
-                }
+                return self.update_bot_status(event.pid, threshold);
             }
             EVENT_TYPE_CONNECT => {
-                let state = self.processes.entry(event.pid).or_insert(ProcessState {
-                    pid: event.pid,
-                    score: 0,
-                    comm: String::new(),
-                    is_bot: false,
-                    last_open_time: None,
-                    open_count: 0,
-                });
-
+                let state = self.get_or_create_state(event.pid);
                 state.score += 5;
-
-                if !state.is_bot && state.score >= self.threshold {
-                    state.is_bot = true;
-                    return Some(state.pid);
-                }
+                return self.update_bot_status(event.pid, threshold);
             }
             EVENT_TYPE_OPEN => {
-                let state = self.processes.entry(event.pid).or_insert(ProcessState {
-                    pid: event.pid,
-                    score: 0,
-                    comm: String::new(),
-                    is_bot: false,
-                    last_open_time: None,
-                    open_count: 0,
-                });
+                let open = unsafe { &event.data.open };
+                let state = self.get_or_create_state(event.pid);
 
                 let now = Instant::now();
                 if let Some(last) = state.last_open_time {
@@ -112,18 +111,35 @@ impl Analyzer {
                 }
                 state.last_open_time = Some(now);
 
-                let open = unsafe { event.data.open };
                 let filename = std::str::from_utf8(&open.filename)
                     .unwrap_or("")
                     .trim_matches(char::from(0));
-                if filename.ends_with(".pdf") || filename.ends_with(".txt") || filename.ends_with(".doc") {
+
+                if Self::check_sensitive_extension(filename) {
                     state.score += 10;
                 }
 
-                if !state.is_bot && state.score >= self.threshold {
-                    state.is_bot = true;
-                    return Some(state.pid);
+                return self.update_bot_status(event.pid, threshold);
+            }
+            EVENT_TYPE_UNLINK | EVENT_TYPE_UNLINKAT => {
+                let path_data = unsafe {
+                    if event.event_type == EVENT_TYPE_UNLINK {
+                        &event.data.unlink
+                    } else {
+                        &event.data.unlinkat
+                    }
+                };
+                let state = self.get_or_create_state(event.pid);
+                state.score += 10;
+
+                let filename = std::str::from_utf8(&path_data.filename)
+                    .unwrap_or("")
+                    .trim_matches(char::from(0));
+
+                if Self::check_sensitive_extension(filename) {
+                    state.score += 10;
                 }
+                return self.update_bot_status(event.pid, threshold);
             }
             _ => {}
         }
@@ -158,6 +174,28 @@ mod tests {
             event.data.exec.comm[..comm.len()].copy_from_slice(comm);
         }
 
+        assert_eq!(analyzer.handle_event(event), Some(1234));
+    }
+
+    #[test]
+    fn test_unlink_scoring() {
+        let mut analyzer = Analyzer::new(20);
+        let mut event = GuardianEvent {
+            event_type: EVENT_TYPE_UNLINK,
+            pid: 1234,
+            data: EventData {
+                unlink: PathEvent {
+                    filename: [0; 64],
+                },
+            },
+        };
+
+        let filename = b"test.pdf\0";
+        unsafe {
+            event.data.unlink.filename[..filename.len()].copy_from_slice(filename);
+        }
+
+        // 10 base + 10 for .pdf = 20 score, which meets threshold
         assert_eq!(analyzer.handle_event(event), Some(1234));
     }
 
