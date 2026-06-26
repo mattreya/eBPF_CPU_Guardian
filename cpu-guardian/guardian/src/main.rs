@@ -48,21 +48,21 @@ async fn main() -> Result<(), anyhow::Error> {
         warn!("failed to initialize eBPF logger: {}", e);
     }
 
-    let program_exec: &mut TracePoint = bpf.program_mut("sys_enter_execve").unwrap().try_into()?;
-    program_exec.load()?;
-    program_exec.attach("syscalls", "sys_enter_execve")?;
+    let program_names = [
+        ("syscalls", "sys_enter_execve"),
+        ("syscalls", "sys_enter_openat"),
+        ("syscalls", "sys_enter_connect"),
+        ("syscalls", "sys_enter_unlink"),
+        ("syscalls", "sys_enter_unlinkat"),
+        ("sched", "sched_process_fork"),
+    ];
 
-    let program_open: &mut TracePoint = bpf.program_mut("sys_enter_openat").unwrap().try_into()?;
-    program_open.load()?;
-    program_open.attach("syscalls", "sys_enter_openat")?;
-
-    let program_connect: &mut TracePoint = bpf.program_mut("sys_enter_connect").unwrap().try_into()?;
-    program_connect.load()?;
-    program_connect.attach("syscalls", "sys_enter_connect")?;
-
-    let program_fork: &mut TracePoint = bpf.program_mut("sched_process_fork").unwrap().try_into()?;
-    program_fork.load()?;
-    program_fork.attach("sched", "sched_process_fork")?;
+    for (category, name) in program_names {
+        let program: &mut TracePoint = bpf.program_mut(name).ok_or_else(|| anyhow::anyhow!("program {} not found", name))?.try_into()?;
+        program.load()?;
+        program.attach(category, name)?;
+        info!("Attached eBPF program: {}", name);
+    }
 
     let bpf: &'static mut Ebpf = Box::leak(Box::new(bpf));
 
