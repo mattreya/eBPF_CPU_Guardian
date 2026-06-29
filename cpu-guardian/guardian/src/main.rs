@@ -48,19 +48,27 @@ async fn main() -> Result<(), anyhow::Error> {
         warn!("failed to initialize eBPF logger: {}", e);
     }
 
-    let program_exec: &mut TracePoint = bpf.program_mut("sys_enter_execve").unwrap().try_into()?;
+    let program_exec: &mut TracePoint = bpf.program_mut("sys_enter_execve").expect("program sys_enter_execve not found").try_into()?;
     program_exec.load()?;
     program_exec.attach("syscalls", "sys_enter_execve")?;
 
-    let program_open: &mut TracePoint = bpf.program_mut("sys_enter_openat").unwrap().try_into()?;
+    let program_open: &mut TracePoint = bpf.program_mut("sys_enter_openat").expect("program sys_enter_openat not found").try_into()?;
     program_open.load()?;
     program_open.attach("syscalls", "sys_enter_openat")?;
 
-    let program_connect: &mut TracePoint = bpf.program_mut("sys_enter_connect").unwrap().try_into()?;
+    let program_unlink: &mut TracePoint = bpf.program_mut("sys_enter_unlink").expect("program sys_enter_unlink not found").try_into()?;
+    program_unlink.load()?;
+    program_unlink.attach("syscalls", "sys_enter_unlink")?;
+
+    let program_unlinkat: &mut TracePoint = bpf.program_mut("sys_enter_unlinkat").expect("program sys_enter_unlinkat not found").try_into()?;
+    program_unlinkat.load()?;
+    program_unlinkat.attach("syscalls", "sys_enter_unlinkat")?;
+
+    let program_connect: &mut TracePoint = bpf.program_mut("sys_enter_connect").expect("program sys_enter_connect not found").try_into()?;
     program_connect.load()?;
     program_connect.attach("syscalls", "sys_enter_connect")?;
 
-    let program_fork: &mut TracePoint = bpf.program_mut("sched_process_fork").unwrap().try_into()?;
+    let program_fork: &mut TracePoint = bpf.program_mut("sched_process_fork").expect("program sched_process_fork not found").try_into()?;
     program_fork.load()?;
     program_fork.attach("sched", "sched_process_fork")?;
 
