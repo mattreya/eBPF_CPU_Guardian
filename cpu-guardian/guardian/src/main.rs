@@ -56,6 +56,14 @@ async fn main() -> Result<(), anyhow::Error> {
     program_open.load()?;
     program_open.attach("syscalls", "sys_enter_openat")?;
 
+    let program_unlink: &mut TracePoint = bpf.program_mut("sys_enter_unlink").unwrap().try_into()?;
+    program_unlink.load()?;
+    program_unlink.attach("syscalls", "sys_enter_unlink")?;
+
+    let program_unlinkat: &mut TracePoint = bpf.program_mut("sys_enter_unlinkat").unwrap().try_into()?;
+    program_unlinkat.load()?;
+    program_unlinkat.attach("syscalls", "sys_enter_unlinkat")?;
+
     let program_connect: &mut TracePoint = bpf.program_mut("sys_enter_connect").unwrap().try_into()?;
     program_connect.load()?;
     program_connect.attach("syscalls", "sys_enter_connect")?;
